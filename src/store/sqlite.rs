@@ -1,0 +1,621 @@
+use async_trait::async_trait;
+use chrono::Utc;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use uuid::Uuid;
+
+use super::{RecentRepo, Store};
+use crate::core::{Event, Session};
+
+/// SQLite-based session store
+pub struct SqliteStore {
+    pool: SqlitePool,
+}
+
+impl SqliteStore {
+    /// Create a new `SQLite` store at the given path
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database cannot be created or migrations fail.
+    pub async fn new(db_path: &Path) -> anyhow::Result<Self> {
+        // Ensure parent directory exists
+        if let Some(parent) = db_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path.display()))?
+            .create_if_missing(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await?;
+
+        // Run migrations
+        Self::run_migrations(&pool).await?;
+
+        Ok(Self { pool })
+    }
+
+    /// Run database migrations
+    async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
+        // Create schema_version table if it doesn't exist
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS schema_version (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            ",
+        )
+        .execute(pool)
+        .await?;
+
+        // Get current schema version
+        let current_version: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(version) FROM schema_version"
+        )
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+
+        let current_version = current_version.unwrap_or(0);
+
+        // Apply migrations sequentially
+        if current_version < 1 {
+            Self::migrate_to_v1(pool).await?;
+        }
+
+        if current_version < 2 {
+            Self::migrate_to_v2(pool).await?;
+        }
+
+        if current_version < 3 {
+            Self::migrate_to_v3(pool).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Migration v1: Initial schema (sessions and events tables)
+    async fn migrate_to_v1(pool: &SqlitePool) -> anyhow::Result<()> {
+        tracing::info!("Applying migration v1: Initial schema");
+
+        // Create sessions table
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                branch_name TEXT NOT NULL,
+                backend_id TEXT,
+                initial_prompt TEXT NOT NULL,
+                dangerous_skip_checks INTEGER NOT NULL,
+                pr_url TEXT,
+                pr_check_status TEXT,
+                access_mode TEXT NOT NULL DEFAULT 'ReadWrite',
+                proxy_port INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            ",
+        )
+        .execute(pool)
+        .await?;
+
+        // Create events table
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            )
+            ",
+        )
+        .execute(pool)
+        .await?;
+
+        // Create index on events.session_id
+        sqlx::query(
+            r"
+            CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)
+            ",
+        )
+        .execute(pool)
+        .await?;
+
+        // Record migration
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?)"
+        )
+        .bind(1)
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await?;
+
+        tracing::info!("Migration v1 complete");
+        Ok(())
+    }
+
+    /// Migration v2: Add recent repositories tracking
+    async fn migrate_to_v2(pool: &SqlitePool) -> anyhow::Result<()> {
+        tracing::info!("Applying migration v2: Recent repositories");
+
+        // Create recent_repos table
+        sqlx::query(
+            r"
+            CREATE TABLE IF NOT EXISTS recent_repos (
+                repo_path TEXT PRIMARY KEY,
+                last_used TEXT NOT NULL
+            )
+            ",
+        )
+        .execute(pool)
+        .await?;
+
+        // Create index on last_used for efficient ordering
+        sqlx::query(
+            r"
+            CREATE INDEX IF NOT EXISTS idx_recent_repos_last_used
+            ON recent_repos(last_used DESC)
+            ",
+        )
+        .execute(pool)
+        .await?;
+
+        // Record migration
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?)"
+        )
+        .bind(2)
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await?;
+
+        tracing::info!("Migration v2 complete");
+
+        // Migration: Add access_mode column if it doesn't exist (for existing databases)
+        let access_mode_exists: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'access_mode'"
+        )
+        .fetch_one(pool)
+        .await
+        .map(|count: i64| count > 0)
+        .unwrap_or(false);
+
+        if !access_mode_exists {
+            tracing::info!("Running migration: Adding access_mode column to sessions table");
+            sqlx::query(
+                "ALTER TABLE sessions ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'ReadWrite'"
+            )
+            .execute(pool)
+            .await?;
+        }
+
+        // Migration: Add proxy_port column if it doesn't exist
+        let proxy_port_exists: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'proxy_port'"
+        )
+        .fetch_one(pool)
+        .await
+        .map(|count: i64| count > 0)
+        .unwrap_or(false);
+
+        if !proxy_port_exists {
+            tracing::info!("Running migration: Adding proxy_port column to sessions table");
+            sqlx::query(
+                "ALTER TABLE sessions ADD COLUMN proxy_port INTEGER"
+            )
+            .execute(pool)
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Migration v3: Add Claude working status tracking
+    async fn migrate_to_v3(pool: &SqlitePool) -> anyhow::Result<()> {
+        tracing::info!("Applying migration v3: Claude working status");
+
+        // Add claude_status column
+        let claude_status_exists: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'claude_status'"
+        )
+        .fetch_one(pool)
+        .await
+        .map(|count: i64| count > 0)
+        .unwrap_or(false);
+
+        if !claude_status_exists {
+            sqlx::query(
+                "ALTER TABLE sessions ADD COLUMN claude_status TEXT NOT NULL DEFAULT 'Unknown'"
+            )
+            .execute(pool)
+            .await?;
+        }
+
+        // Add claude_status_updated_at column
+        let status_time_exists: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'claude_status_updated_at'"
+        )
+        .fetch_one(pool)
+        .await
+        .map(|count: i64| count > 0)
+        .unwrap_or(false);
+
+        if !status_time_exists {
+            sqlx::query(
+                "ALTER TABLE sessions ADD COLUMN claude_status_updated_at TEXT"
+            )
+            .execute(pool)
+            .await?;
+        }
+
+        // Record migration
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?)"
+        )
+        .bind(3)
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await?;
+
+        tracing::info!("Migration v3 complete");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Store for SqliteStore {
+    async fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
+        let rows = sqlx::query_as::<_, SessionRow>("SELECT * FROM sessions")
+            .fetch_all(&self.pool)
+            .await?;
+
+        tracing::debug!("Loaded {} session rows from database", rows.len());
+
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.try_into().map_err(|e: anyhow::Error| {
+                    tracing::error!(
+                        "Failed to parse session row {}: {}",
+                        i,
+                        e
+                    );
+                    e
+                })
+            })
+            .collect()
+    }
+
+    async fn get_session(&self, id: Uuid) -> anyhow::Result<Option<Session>> {
+        let row = sqlx::query_as::<_, SessionRow>("SELECT * FROM sessions WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+
+        match row {
+            Some(r) => Ok(Some(r.try_into()?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn save_session(&self, session: &Session) -> anyhow::Result<()> {
+        sqlx::query(
+            r"
+            INSERT OR REPLACE INTO sessions (
+                id, name, status, backend, agent, repo_path, worktree_path,
+                branch_name, backend_id, initial_prompt, dangerous_skip_checks,
+                pr_url, pr_check_status, claude_status, claude_status_updated_at,
+                access_mode, proxy_port, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ",
+        )
+        .bind(session.id.to_string())
+        .bind(&session.name)
+        .bind(serde_json::to_string(&session.status)?)
+        .bind(serde_json::to_string(&session.backend)?)
+        .bind(serde_json::to_string(&session.agent)?)
+        .bind(session.repo_path.to_string_lossy().to_string())
+        .bind(session.worktree_path.to_string_lossy().to_string())
+        .bind(&session.branch_name)
+        .bind(&session.backend_id)
+        .bind(&session.initial_prompt)
+        .bind(session.dangerous_skip_checks)
+        .bind(&session.pr_url)
+        .bind(
+            session
+                .pr_check_status
+                .and_then(|s| serde_json::to_string(&s).ok()),
+        )
+        .bind(serde_json::to_string(&session.claude_status)?)
+        .bind(
+            session
+                .claude_status_updated_at
+                .map(|t| t.to_rfc3339()),
+        )
+        .bind(session.access_mode.to_string())
+        .bind(session.proxy_port.map(|p| p as i64))
+        .bind(session.created_at.to_rfc3339())
+        .bind(session.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn delete_session(&self, id: Uuid) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    async fn record_event(&self, event: &Event) -> anyhow::Result<()> {
+        let payload = serde_json::to_string(&event.event_type)?;
+
+        sqlx::query(
+            r"
+            INSERT INTO events (session_id, event_type, payload, timestamp)
+            VALUES (?, ?, ?, ?)
+            ",
+        )
+        .bind(event.session_id.to_string())
+        .bind(event_type_name(&event.event_type))
+        .bind(payload)
+        .bind(event.timestamp.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn get_events(&self, session_id: Uuid) -> anyhow::Result<Vec<Event>> {
+        let rows = sqlx::query_as::<_, EventRow>(
+            "SELECT * FROM events WHERE session_id = ? ORDER BY id ASC",
+        )
+        .bind(session_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn get_all_events(&self) -> anyhow::Result<Vec<Event>> {
+        let rows = sqlx::query_as::<_, EventRow>("SELECT * FROM events ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn add_recent_repo(&self, repo_path: PathBuf) -> anyhow::Result<()> {
+        // Canonicalize the path to prevent duplicates from different representations
+        // (e.g., /home/user/repo vs /home/user/./repo vs ~/repo)
+        let canonical = repo_path
+            .canonicalize()
+            .unwrap_or_else(|_| repo_path.clone()); // Fall back to original if canonicalization fails
+
+        let now = Utc::now();
+        sqlx::query(
+            r"
+            INSERT OR REPLACE INTO recent_repos (repo_path, last_used)
+            VALUES (?, ?)
+            ",
+        )
+        .bind(canonical.to_string_lossy().to_string())
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn get_recent_repos(&self) -> anyhow::Result<Vec<RecentRepo>> {
+        // Use compile-time constant instead of format!() for cleaner SQL
+        const QUERY: &str = "SELECT * FROM recent_repos ORDER BY last_used DESC LIMIT 10";
+
+        let rows = sqlx::query_as::<_, RecentRepoRow>(QUERY)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut repos: Vec<RecentRepo> = rows.into_iter().map(TryInto::try_into).collect::<Result<Vec<_>, _>>()?;
+
+        // Lazy cleanup: Remove entries for repos that no longer exist on disk
+        // This keeps the database clean without requiring periodic maintenance
+        let mut paths_to_remove = Vec::new();
+        repos.retain(|repo| {
+            let exists = repo.repo_path.exists();
+            if !exists {
+                paths_to_remove.push(repo.repo_path.clone());
+                tracing::debug!(
+                    path = %repo.repo_path.display(),
+                    "Removing stale recent repo entry (path no longer exists)"
+                );
+            }
+            exists
+        });
+
+        // Delete stale entries from database
+        for path in paths_to_remove {
+            if let Err(e) = sqlx::query("DELETE FROM recent_repos WHERE repo_path = ?")
+                .bind(path.to_string_lossy().to_string())
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!("Failed to delete stale recent repo entry: {e}");
+            }
+        }
+
+        Ok(repos)
+    }
+}
+
+/// Helper to get event type name for storage
+const fn event_type_name(event_type: &crate::core::events::EventType) -> &'static str {
+    use crate::core::events::EventType;
+    match event_type {
+        EventType::SessionCreated { .. } => "SessionCreated",
+        EventType::StatusChanged { .. } => "StatusChanged",
+        EventType::BackendIdSet { .. } => "BackendIdSet",
+        EventType::PrLinked { .. } => "PrLinked",
+        EventType::CheckStatusChanged { .. } => "CheckStatusChanged",
+        EventType::ClaudeStatusChanged { .. } => "ClaudeStatusChanged",
+        EventType::SessionArchived => "SessionArchived",
+        EventType::SessionDeleted { .. } => "SessionDeleted",
+        EventType::SessionRestored => "SessionRestored",
+    }
+}
+
+/// Row type for sessions table
+#[derive(sqlx::FromRow)]
+struct SessionRow {
+    id: String,
+    name: String,
+    status: String,
+    backend: String,
+    agent: String,
+    repo_path: String,
+    worktree_path: String,
+    branch_name: String,
+    backend_id: Option<String>,
+    initial_prompt: String,
+    dangerous_skip_checks: bool,
+    pr_url: Option<String>,
+    pr_check_status: Option<String>,
+    claude_status: String,
+    claude_status_updated_at: Option<String>,
+    access_mode: String,
+    proxy_port: Option<i64>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl TryFrom<SessionRow> for Session {
+    type Error = anyhow::Error;
+
+    fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
+        let id = Uuid::parse_str(&row.id)
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid id '{}': {}", row.name, row.id, e))?;
+
+        let status = serde_json::from_str(&row.status)
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid status '{}': {}", row.name, row.status, e))?;
+
+        let backend = serde_json::from_str(&row.backend)
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid backend '{}': {}", row.name, row.backend, e))?;
+
+        let agent = serde_json::from_str(&row.agent)
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid agent '{}': {}", row.name, row.agent, e))?;
+
+        let pr_check_status = row
+            .pr_check_status
+            .map(|s| {
+                serde_json::from_str(&s)
+                    .map_err(|e| anyhow::anyhow!("session '{}': invalid pr_check_status '{}': {}", row.name, s, e))
+            })
+            .transpose()?;
+
+        // Try JSON first, then fall back to parsing raw enum variant name
+        // (migration v3 used DEFAULT 'Unknown' which is not valid JSON)
+        let claude_status: crate::core::ClaudeWorkingStatus = serde_json::from_str(&row.claude_status)
+            .or_else(|_| row.claude_status.parse())
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid claude_status '{}': {}", row.name, row.claude_status, e))?;
+
+        let claude_status_updated_at = row
+            .claude_status_updated_at
+            .map(|s| {
+                chrono::DateTime::parse_from_rfc3339(&s)
+                    .map(Into::into)
+                    .map_err(|e| anyhow::anyhow!("session '{}': invalid claude_status_updated_at '{}': {}", row.name, s, e))
+            })
+            .transpose()?;
+
+        let created_at = chrono::DateTime::parse_from_rfc3339(&row.created_at)
+            .map(Into::into)
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid created_at '{}': {}", row.name, row.created_at, e))?;
+
+        let updated_at = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
+            .map(Into::into)
+            .map_err(|e| anyhow::anyhow!("session '{}': invalid updated_at '{}': {}", row.name, row.updated_at, e))?;
+
+        Ok(Self {
+            id,
+            name: row.name,
+            status,
+            backend,
+            agent,
+            repo_path: row.repo_path.into(),
+            worktree_path: row.worktree_path.into(),
+            branch_name: row.branch_name,
+            backend_id: row.backend_id,
+            initial_prompt: row.initial_prompt,
+            dangerous_skip_checks: row.dangerous_skip_checks,
+            pr_url: row.pr_url,
+            pr_check_status,
+            claude_status,
+            claude_status_updated_at,
+            access_mode: row.access_mode.parse().unwrap_or_default(),
+            proxy_port: row.proxy_port.map(|p| p as u16),
+            created_at,
+            updated_at,
+        })
+    }
+}
+
+/// Row type for events table
+#[derive(sqlx::FromRow)]
+struct EventRow {
+    id: i64,
+    session_id: String,
+    #[allow(dead_code)]
+    event_type: String,
+    payload: String,
+    timestamp: String,
+}
+
+impl TryFrom<EventRow> for Event {
+    type Error = anyhow::Error;
+
+    fn try_from(row: EventRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            session_id: Uuid::parse_str(&row.session_id)?,
+            event_type: serde_json::from_str(&row.payload)?,
+            timestamp: chrono::DateTime::parse_from_rfc3339(&row.timestamp)?.into(),
+        })
+    }
+}
+
+/// Row type for recent_repos table
+#[derive(sqlx::FromRow)]
+struct RecentRepoRow {
+    repo_path: String,
+    last_used: String,
+}
+
+impl TryFrom<RecentRepoRow> for RecentRepo {
+    type Error = anyhow::Error;
+
+    fn try_from(row: RecentRepoRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            repo_path: row.repo_path.into(),
+            last_used: chrono::DateTime::parse_from_rfc3339(&row.last_used)?.into(),
+        })
+    }
+}
