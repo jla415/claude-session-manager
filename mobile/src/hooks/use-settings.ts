@@ -13,8 +13,8 @@ export function useSettings() {
       try {
         const url = await getDaemonUrl();
         setDaemonUrlState(url);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load settings");
+      } catch (error_) {
+        setError(error_ instanceof Error ? error_.message : "Failed to load settings");
       } finally {
         setIsLoading(false);
       }
@@ -35,8 +35,8 @@ export function useSettings() {
       setDaemonUrlState(url);
       setError(null);
       return true;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save URL");
+    } catch (error_) {
+      setError(error_ instanceof Error ? error_.message : "Failed to save URL");
       return false;
     }
   }, []);

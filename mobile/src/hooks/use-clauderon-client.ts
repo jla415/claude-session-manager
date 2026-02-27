@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { ClauderonClient } from "../api/ClauderonClient";
-import { useSettings } from "./useSettings";
+import { useSettings } from "./use-settings";
 
 /**
  * Hook to get a memoized Clauderon API client

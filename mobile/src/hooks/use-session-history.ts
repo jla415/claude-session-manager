@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from "react";
-import { parseHistoryLinesAuto } from "../lib/historyParser";
-import type { Message } from "../lib/claudeParser";
-import { useClauderonClient } from "./useClauderonClient";
+import { parseHistoryLinesAuto } from "../lib/history-parser";
+import type { Message } from "../lib/claude-parser";
+import { useClauderonClient } from "./use-clauderon-client";
 
 export type HistoryState = {
   messages: Message[];
@@ -37,11 +37,7 @@ export function useSessionHistory(sessionId: string | null, pollingInterval = 20
     const fetchHistory = async () => {
       try {
         // Fetch new lines since last poll
-        const response = await client.getSessionHistory(
-          sessionId,
-          lastLineRef.current,
-          undefined, // no limit
-        );
+        const response = await client.getSessionHistory(sessionId, lastLineRef.current);
 
         if (!isActive) {
           return;
@@ -68,12 +64,12 @@ export function useSessionHistory(sessionId: string | null, pollingInterval = 20
 
         setError(null);
         setIsLoading(false);
-      } catch (err) {
+      } catch (error_) {
         if (!isActive) {
           return;
         }
 
-        setError(err instanceof Error ? err.message : "Failed to fetch history");
+        setError(error_ instanceof Error ? error_.message : "Failed to fetch history");
         setIsLoading(false);
       }
     };

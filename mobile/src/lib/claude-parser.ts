@@ -31,8 +31,8 @@ export type Message = {
  * Generate a simple UUID for React Native
  */
 function generateUUID(): string {
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replaceAll(/[xy]/g, (c) => {
+    const r = Math.trunc(Math.random() * 16);
     const v = c === "x" ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
@@ -43,7 +43,7 @@ function generateUUID(): string {
  */
 export function stripAnsi(text: string): string {
   const ESC = String.fromCodePoint(0x1b);
-  return text.replace(new RegExp(`${ESC}\\[[0-9;]*[a-zA-Z]`, "g"), "");
+  return text.replaceAll(new RegExp(String.raw`${ESC}\[[0-9;]*[a-z]`, "gi"), "");
 }
 
 /**
@@ -75,13 +75,13 @@ export function extractFilePath(text: string): string | undefined {
   }
 
   // Match patterns like: Reading /path/to/file
-  const readingMatch = /Reading\s+([^\s]+)/i.exec(text);
+  const readingMatch = /Reading\s+(\S+)/i.exec(text);
   if (readingMatch) {
     return readingMatch[1];
   }
 
   // Match patterns like: Writing to /path/to/file
-  const writingMatch = /Writing\s+(?:to\s+)?([^\s]+)/i.exec(text);
+  const writingMatch = /Writing\s+(?:to\s+)?(\S+)/i.exec(text);
   if (writingMatch) {
     return writingMatch[1];
   }
@@ -145,7 +145,7 @@ export function parseMessages(terminalOutput: string): Message[] {
       }
       currentMessage = {
         role: "user",
-        content: [trimmed.replace(/^(>|User:)\s*/, "")],
+        content: [trimmed.replace(/^(?:>|User:)\s*/, "")],
         toolUses: [],
       };
       continue;

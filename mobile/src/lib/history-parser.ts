@@ -6,35 +6,13 @@
  * for different agent formats (Claude Code vs Codex).
  */
 
-import type { Message, MessageRole, ToolUse, CodeBlock } from "./claudeParser";
-import { extractCodeBlocks } from "./claudeParser";
-import { isCodexFormat, parseCodexHistoryLines } from "./codexHistoryParser";
+import type { z } from "zod";
+import type { Message, MessageRole, ToolUse, CodeBlock } from "./claude-parser";
+import { extractCodeBlocks } from "./claude-parser";
+import { isCodexFormat, parseCodexHistoryLines } from "./codex-history-parser";
+import { HistoryEntrySchema } from "./schemas";
 
-/**
- * Raw JSONL entry from Claude Code's history file
- */
-type HistoryEntry = {
-  type: "user" | "assistant" | "summary" | "file-history-snapshot";
-  uuid: string;
-  parentUuid: string | null;
-  timestamp: string; // ISO 8601
-  sessionId?: string;
-  message?: {
-    role: "user" | "assistant";
-    content:
-      | string
-      | {
-          type: "text" | "tool_use" | "tool_result";
-          text?: string;
-          id?: string; // for tool_use
-          name?: string; // for tool_use
-          input?: Record<string, unknown>; // for tool_use
-          tool_use_id?: string; // for tool_result
-          content?: string | unknown[]; // for tool_result
-          is_error?: boolean; // for tool_result
-        }[];
-  };
-};
+type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
 
 /**
  * Parse a single JSONL line into a Message
@@ -44,7 +22,7 @@ type HistoryEntry = {
  */
 export function parseHistoryEntry(line: string): Message | null {
   try {
-    const entry = JSON.parse(line) as HistoryEntry;
+    const entry = HistoryEntrySchema.parse(JSON.parse(line));
 
     // Skip non-message entries
     if (entry.type !== "user" && entry.type !== "assistant") {
@@ -163,7 +141,7 @@ export function parseHistoryLines(lines: string[]): Message[] {
     }
 
     try {
-      const entry = JSON.parse(line) as HistoryEntry;
+      const entry = HistoryEntrySchema.parse(JSON.parse(line));
       const message = parseHistoryEntry(line);
 
       // Collect tool uses from assistant messages
@@ -186,7 +164,13 @@ export function parseHistoryLines(lines: string[]): Message[] {
   }
 
   // Return only the parsed messages (filter out nulls)
-  return parsedEntries.map(({ message }) => message).filter((m): m is Message => m !== null);
+  const result: Message[] = [];
+  for (const { message } of parsedEntries) {
+    if (message !== null) {
+      result.push(message);
+    }
+  }
+  return result;
 }
 
 /**

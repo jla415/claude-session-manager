@@ -1,6 +1,6 @@
 import { useEffect, useState, useMemo } from "react";
 import { ConsoleClient } from "../api/ConsoleClient";
-import { useSettings } from "./useSettings";
+import { useSettings } from "./use-settings";
 
 /**
  * Hook to manage a console WebSocket connection
