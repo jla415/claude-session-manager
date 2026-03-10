@@ -451,6 +451,27 @@ This design ensures hooks are isolated per container and don't require host file
 - `/ws/console/:session_id` - Terminal console stream
 - `/ws/events` - Real-time session events
 
+## Syncing from Upstream
+
+This repo was extracted from [shepherdjerred/monorepo](https://github.com/shepherdjerred/monorepo) (`packages/clauderon`) using `git filter-repo`. To pull in upstream changes:
+
+```bash
+# Clone upstream and filter to just clauderon
+git clone https://github.com/shepherdjerred/monorepo.git /tmp/monorepo-sync
+cd /tmp/monorepo-sync
+git filter-repo --subdirectory-filter packages/clauderon
+
+# Merge into this repo
+cd ~/code/claude-session-manager
+git remote add upstream /tmp/monorepo-sync
+git fetch upstream
+git merge upstream/main --allow-unrelated-histories
+
+# Clean up
+rm -rf /tmp/monorepo-sync
+git remote remove upstream
+```
+
 ## Alternatives
 
 - [hapi](https://github.com/tiann/hapi/) - Headless API for Claude Code
