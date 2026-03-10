@@ -13,7 +13,7 @@ This directory contains example Dockerfiles for building Clauderon-compatible im
 - `bash` shell
 - `curl` for hooks
 - Claude Code and Codex CLIs (via npm)
-- Node.js 22
+- Node.js 24 (LTS)
 - Standard utilities (from base image: `mkdir`, `chmod`, `cat`, `date`)
 
 **Use when**: You want the smallest possible image and will add development tools yourself.
