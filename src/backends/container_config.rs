@@ -342,7 +342,7 @@ impl Default for DockerConfig {
     fn default() -> Self {
         Self {
             image: ImageConfig {
-                image: "ghcr.io/shepherdjerred/dotfiles:latest".to_owned(),
+                image: "ghcr.io/jla415/claude-session-manager:latest".to_owned(),
                 pull_policy: ImagePullPolicy::IfNotPresent,
                 registry_auth: None,
             },
