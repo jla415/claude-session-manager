@@ -12,7 +12,8 @@ This directory contains example Dockerfiles for building Clauderon-compatible im
 
 - `bash` shell
 - `curl` for hooks
-- Claude Code CLI
+- Claude Code and Codex CLIs (via npm)
+- Node.js 22
 - Standard utilities (from base image: `mkdir`, `chmod`, `cat`, `date`)
 
 **Use when**: You want the smallest possible image and will add development tools yourself.
@@ -36,7 +37,7 @@ docker build -f minimal.Dockerfile -t clauderon-minimal .
 - `build-essential` (gcc, g++, make)
 - Common tools (`wget`, `unzip`)
 
-**Use when**: You want a good starting point with essential development tools.
+**Use when**: You want a good starting point with essential development tools. Includes both Claude Code and Codex.
 
 **Build**:
 

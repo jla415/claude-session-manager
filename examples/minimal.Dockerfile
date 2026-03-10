@@ -10,10 +10,13 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI
-# Note: Replace with actual installation method
-# This is a placeholder - see https://claude.ai for installation instructions
-RUN curl -fsSL https://install.claude.ai/cli.sh | sh
+# Install Node.js (required for Claude Code and Codex CLIs)
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+    apt-get install -y nodejs && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install Claude Code and Codex CLIs
+RUN npm install -g @anthropic-ai/claude-code @openai/codex
 
 # Set working directory
 WORKDIR /workspace
